@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Image Encryptor / Decryptor — Single File</title>
+  <style>
+    :root{font-family:system-ui,-apple-system,Segoe UI,Roboto,'Helvetica Neue',Arial}
+    body{max-width:900px;margin:28px auto;padding:18px}
+    .card{border:1px solid #ddd;border-radius:12px;padding:18px;margin-bottom:14px}
+    label{display:block;margin-bottom:8px;font-weight:600}
+    input[type=text], input[type=password], button, select{padding:10px;border-radius:8px;border:1px solid #bbb}
+    button{cursor:pointer}
+    .row{display:flex;gap:12px;align-items:center}
+    .preview{max-width:100%;max-height:380px;border-radius:8px;border:1px dashed #ccc;padding:8px}
+    .muted{color:#666;font-size:13px}
+    pre{background:#f6f6f6;padding:8px;border-radius:6px;overflow:auto}
+    .danger{color:#b00}
+  </style>
+</head>
+<body>
+  <h1>Image Encryptor / Decryptor (HTML single file)</h1>
+  <p class="muted">Encrypt an image file with a passphrase (PBKDF2 -> AES-GCM). The app produces a single binary file containing salt + iv + ciphertext. Decrypt by supplying the same passphrase and that binary file.</p>
+
+  <div class="card">
+    <h2>Encrypt an image</h2>
+    <label for="fileInput">Choose image (drag & drop supported)</label>
+    <input id="fileInput" type="file" accept="image/*" />
+    <div style="height:8px"></div>
+    <label for="passEncrypt">Passphrase</label>
+    <input id="passEncrypt" type="password" placeholder="Type a strong passphrase" />
+    <div style="height:8px"></div>
+    <div class="row">
+      <button id="encryptBtn">Encrypt & Download</button>
+      <button id="previewEncBtn">Preview Selected Image</button>
+      <div class="muted">Iterations: <span id="iterCount">200000</span></div>
+    </div>
+    <div style="height:12px"></div>
+    <div id="encStatus" class="muted"></div>
+  </div>
+
+  <div class="card">
+    <h2>Decrypt a file</h2>
+    <label for="encFileInput">Choose previously encrypted file (.bin)</label>
+    <input id="encFileInput" type="file" accept="*/*" />
+    <div style="height:8px"></div>
+    <label for="passDecrypt">Passphrase</label>
+    <input id="passDecrypt" type="password" placeholder="Type the passphrase used to encrypt" />
+    <div style="height:8px"></div>
+    <div class="row">
+      <button id="decryptBtn">Decrypt & Preview</button>
+      <a id="downloadDec" style="display:none;margin-left:8px" download>Download Image</a>
+    </div>
+    <div style="height:12px"></div>
+    <div id="decStatus" class="muted"></div>
+  </div>
+
+  <div class="card">
+    <h2>Preview</h2>
+    <div id="previewArea" class="muted">No preview yet.</div>
+  </div>
+
+  <script>
+    // --- CONFIG ---
+    const PBKDF2_ITERS = 200000; // number of iterations (adjust for performance/security)
+    const SALT_LENGTH = 16; // bytes
+    const IV_LENGTH = 12; // bytes for AES-GCM
+    const KEY_LENGTH = 256; // bits
+
+    // --- helpers ---
+    function bufToHex(buf){
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,'0')).join('')
+    }
+
+    async function getKeyFromPassphrase(passphrase, salt) {
+      // Derive an AES-GCM key using PBKDF2
+      const enc = new TextEncoder();
+      const passKey = await crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+      return crypto.subtle.deriveKey(
+        {name: 'PBKDF2', salt, iterations: PBKDF2_ITERS, hash: 'SHA-256'},
+        passKey,
+        {name:'AES-GCM', length: KEY_LENGTH},
+        false,
+        ['encrypt','decrypt']
+      );
+    }
+
+    function concatBuffers(...parts){
+      const total = parts.reduce((s,p)=>s + p.byteLength, 0);
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for(const p of parts){ out.set(new Uint8Array(p), offset); offset += p.byteLength }
+      return out.buffer;
+    }
+
+    // --- ENCRYPT ---
+    async function encryptFile(file, passphrase){
+      if(!file) throw new Error('No file provided');
+      const arrayBuffer = await file.arrayBuffer();
+      const salt = crypto.getRandomValues(new Uint8Array(SALT_LENGTH));
+      const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
+      const key = await getKeyFromPassphrase(passphrase, salt.buffer);
+      const ciphertext = await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, arrayBuffer);
+      // Output: salt (16 bytes) || iv (12 bytes) || ciphertext
+      const packaged = concatBuffers(salt.buffer, iv.buffer, ciphertext);
+      return { packaged: new Blob([packaged]), meta:{salt: bufToHex(salt), iv: bufToHex(iv)} };
+    }
+
+    // --- DECRYPT ---
+    async function decryptBlob(blob, passphrase){
+      const ab = await blob.arrayBuffer();
+      if(ab.byteLength < SALT_LENGTH + IV_LENGTH + 1) throw new Error('File too short or invalid');
+      const view = new Uint8Array(ab);
+      const salt = view.slice(0, SALT_LENGTH);
+      const iv = view.slice(SALT_LENGTH, SALT_LENGTH + IV_LENGTH);
+      const ciphertext = view.slice(SALT_LENGTH + IV_LENGTH);
+      const key = await getKeyFromPassphrase(passphrase, salt.buffer);
+      const plain = await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, ciphertext.buffer);
+      return new Blob([plain]);
+    }
+
+    // --- UI wiring ---
+    const fileInput = document.getElementById('fileInput');
+    const passEncrypt = document.getElementById('passEncrypt');
+    const encryptBtn = document.getElementById('encryptBtn');
+    const encStatus = document.getElementById('encStatus');
+    const previewArea = document.getElementById('previewArea');
+    const previewEncBtn = document.getElementById('previewEncBtn');
+
+    const encFileInput = document.getElementById('encFileInput');
+    const passDecrypt = document.getElementById('passDecrypt');
+    const decryptBtn = document.getElementById('decryptBtn');
+    const decStatus = document.getElementById('decStatus');
+    const downloadDec = document.getElementById('downloadDec');
+
+    encryptBtn.addEventListener('click', async ()=>{
+      encStatus.textContent = '';
+      const file = fileInput.files[0];
+      const pass = passEncrypt.value;
+      if(!file){ encStatus.textContent = 'Please choose an image file to encrypt.'; return }
+      if(!pass){ encStatus.textContent = 'Please type a passphrase.'; return }
+      encryptBtn.disabled = true;
+      encStatus.textContent = 'Encrypting — this may take a moment depending on file size and iterations...';
+      try{
+        const {packaged, meta} = await encryptFile(file, pass);
+        const name = file.name + '.enc.bin';
+        const url = URL.createObjectURL(packaged);
+        const a = document.createElement('a');
+        a.href = url; a.download = name; a.textContent = 'download';
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        encStatus.innerHTML = `Done. Download started. <span class="muted">(salt=${meta.salt}, iv=${meta.iv})</span>`;
+      }catch(err){
+        console.error(err);
+        encStatus.innerHTML = '<span class="danger">Encryption failed: '+(err.message||err) +'</span>';
+      }finally{ encryptBtn.disabled = false }
+    });
+
+    previewEncBtn.addEventListener('click', ()=>{
+      const f = fileInput.files[0];
+      if(!f){ previewArea.textContent = 'No file selected.'; return }
+      const url = URL.createObjectURL(f);
+      previewArea.innerHTML = `<img src="${url}" class="preview" onload="URL.revokeObjectURL(this.src)"/>`;
+    });
+
+    decryptBtn.addEventListener('click', async ()=>{
+      decStatus.textContent = '';
+      const blob = encFileInput.files[0];
+      const pass = passDecrypt.value;
+      if(!blob){ decStatus.textContent = 'Choose an encrypted .bin file.'; return }
+      if(!pass){ decStatus.textContent = 'Type the passphrase used when encrypting.'; return }
+      decryptBtn.disabled = true;
+      decStatus.textContent = 'Decrypting...';
+      try{
+        const plainBlob = await decryptBlob(blob, pass);
+        // show preview
+        const url = URL.createObjectURL(plainBlob);
+        previewArea.innerHTML = `<img src="${url}" class="preview" onload="URL.revokeObjectURL(this.src)"/>`;
+        // prepare download link
+        downloadDec.style.display = 'inline-block';
+        downloadDec.href = url;
+        // try to infer original extension from decrypted blob type (may be empty), fallback to .png
+        const ext = plainBlob.type ? plainBlob.type.split('/')[1] : 'png';
+        downloadDec.download = 'decrypted-image.' + ext;
+        downloadDec.textContent = 'Download image';
+        decStatus.textContent = 'Decrypted successfully.';
+      }catch(err){
+        console.error(err);
+        decStatus.innerHTML = '<span class="danger">Decryption failed: '+(err.message||err) +'</span>';
+      }finally{ decryptBtn.disabled = false }
+    });
+
+    // --- drag & drop for fileInput ---
+    ;(function(){
+      const dropArea = fileInput;
+      ['dragenter','dragover'].forEach(ev=>{
+        dropArea.addEventListener(ev, e=>{ e.preventDefault(); e.stopPropagation(); dropArea.style.outline='2px dashed #888' })
+      });
+      ['dragleave','drop'].forEach(ev=>{
+        dropArea.addEventListener(ev, e=>{ e.preventDefault(); e.stopPropagation(); dropArea.style.outline='' })
+      });
+      dropArea.addEventListener('drop', e=>{
+        if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) dropArea.files = e.dataTransfer.files;
+      });
+    }());
+
+    // small compatibility check
+    if(!window.crypto || !crypto.subtle) {
+      alert('Warning: This browser does not support Web Crypto API (crypto.subtle). Use a modern browser (Chrome, Edge, Firefox, Safari).');
+    }
+  </script>
+</body>
+</html>
